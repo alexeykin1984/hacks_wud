@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 from typing import Any
 from unittest.mock import patch
@@ -42,10 +43,8 @@ from pytest_homeassistant_custom_component.typing import WebSocketGenerator
 from custom_components.wud import update as wud_update
 from custom_components.wud.const import DOMAIN
 from custom_components.wud.update import (
-    Stage,
     container_versions,
     resolve_icon,
-    stage_progress,
 )
 
 from .conftest import WudState
@@ -120,18 +119,6 @@ def test_container_versions() -> None:
     )
     digest["result"]["version"] = "4.3.0"
     assert container_versions(digest)[1] == "4.3.0 (222222222222)"
-
-
-def test_stage_progress_monotonic_within_bounds() -> None:
-    assert stage_progress(Stage.PULLING, 0) == 5
-    values = [stage_progress(Stage.PULLING, t) for t in range(0, 600, 10)]
-    assert values == sorted(values)
-    assert values[-1] < 60
-    assert stage_progress(Stage.DONE, 0) == 100
-    # A stage never reaches the start of the next one
-    order = list(wud_update.STAGES)
-    for stage, nxt in zip(order, order[1:], strict=False):
-        assert stage_progress(stage, 10_000) <= wud_update.STAGES[nxt][0]
 
 
 # ---------------------------------------------------------------- entities
@@ -352,6 +339,7 @@ async def test_install_progress_stages(
             ("wud:container-updated", {**new, "status": "running"}),
         ):
             coordinator._handle_event({"type": event_type, "data": container})
+            await asyncio.sleep(0)
         wud.containers[0] = {**new, "status": "running"}
         return AiohttpClientMockResponse(method, url, json={})
 
@@ -376,7 +364,12 @@ async def test_install_progress_stages(
         "finalizing",
         "done",
     ]
-    percentages = [s["percentage"] for s in states if s["in_progress"]]
+    assert any(s["stage"] == "pulling" and s["percentage"] is None for s in states)
+    percentages = [
+        s["percentage"]
+        for s in states
+        if s["in_progress"] and s["percentage"] is not None
+    ]
     assert percentages == sorted(percentages)
     assert percentages[-1] == 100
     assert {s["state"] for s in states if s["in_progress"]} >= {STATE_ON}
@@ -388,6 +381,38 @@ async def test_install_progress_stages(
     assert state.attributes[ATTR_INSTALLED_VERSION] == "1.5.0"
     assert state.attributes["container_id"] == MATTER_NEW_ID
     assert "update_stage" not in state.attributes
+
+
+async def test_install_times_out_if_replacement_has_old_image(
+    hass: HomeAssistant,
+    setup_integration: MockConfigEntry,
+    aioclient_mock: AiohttpClientMocker,
+    wud: WudState,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(wud_update, "SETTLE_TIMEOUT", 0.01)
+    monkeypatch.setattr(wud_update, "SETTLE_POLL", 0)
+    states = _record(hass, MATTER_ENTITY)
+
+    async def run_trigger(method, url, data):
+        wud.containers[0] = {**MATTER, "id": MATTER_NEW_ID}
+        return AiohttpClientMockResponse(method, url, json={})
+
+    aioclient_mock.post(TRIGGER_URL, side_effect=run_trigger)
+    aioclient_mock.get(
+        f"{URL}/api/containers/{MATTER_NEW_ID}/triggers", json=[TRIGGER_COMPOSE]
+    )
+
+    with pytest.raises(HomeAssistantError, match="did not confirm"):
+        await hass.services.async_call(
+            UPDATE_DOMAIN,
+            SERVICE_INSTALL,
+            {ATTR_ENTITY_ID: MATTER_ENTITY},
+            blocking=True,
+        )
+
+    assert all(state["percentage"] != 100 for state in states)
+    assert hass.states.get(MATTER_ENTITY).attributes[ATTR_IN_PROGRESS] is False
 
 
 async def test_install_failure(

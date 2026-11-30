@@ -31,6 +31,14 @@ Home Assistant and add-on updates.
 
 ## Installation
 
+On Home Assistant 2026.11 and later, open **Settings → Marketplace → Add from
+link**, connect GitHub if prompted, and enter
+`https://github.com/alexeykin1984/hacks_wud`. Install **WUD (What's Up Docker)**,
+then add the **WUD** integration under **Settings → Devices & services**.
+Restart Home Assistant when Marketplace prompts you after an update.
+
+On earlier Home Assistant versions:
+
 1. HACS → Integrations → ⋮ → *Custom repositories* → add
    `https://github.com/alexeykin1984/hacks_wud` (category *Integration*), then
    install **WUD (What's Up Docker)**.
@@ -112,18 +120,20 @@ Apply it with `docker compose pull wud && docker compose up -d wud`.
 
 ## How the progress is calculated
 
-The percentage follows the stages reported by the WUD event stream. Between stages
-it keeps creeping towards the next one, so it doesn't freeze during long pulls.
-The current stage is in the `update_stage` attribute.
+During an image pull, the integration reads layer progress from the WUD log stream
+for Docker and Docker Compose triggers. It uses byte counts when available and
+shows indeterminate progress while it waits for enough data. Later milestones
+follow container events and the trigger response. The current stage is in the
+`update_stage` attribute.
 
 - **0%** `starting` — install requested
-- **5 → 60%** `pulling` — the trigger is running (image pull)
+- **5 → 60%** `pulling` — WUD reports image download progress
 - **65%** `stopped` — the old container stopped
 - **75%** `removed` — the old container was removed
 - **85%** `created` — the new container appeared in WUD
 - **95%** `started` — the new container is running
 - **98%** `finalizing` — the trigger finished
-- **100%** `done` — WUD indexed the updated container
+- **100%** `done` — WUD confirmed the updated container is running
 
 With the `dockercompose` trigger WUD answers before it notices the new container,
 so 75 / 85 / 95% are usually skipped.

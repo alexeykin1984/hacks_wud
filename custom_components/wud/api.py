@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import base64
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 import json
 import logging
 from typing import Any
@@ -142,24 +142,39 @@ class WudApiClient:
             "POST", "/api/containers/watch", timeout=TRIGGER_TIMEOUT
         )
 
-    async def events(self) -> AsyncIterator[dict[str, Any]]:
+    def events(self) -> AsyncIterator[dict[str, Any]]:
         """Yield events from the SSE stream until it closes.
 
         The first item is a synthetic ``{"type": "connected"}`` event.
         """
+        return self._stream("/api/events", connected=True)
+
+    def logs(self) -> AsyncGenerator[dict[str, Any]]:
+        """Yield WUD log records, starting with the server's recent history."""
+        return self._stream("/api/log/stream")
+
+    async def _stream(
+        self, path: str, *, connected: bool = False
+    ) -> AsyncGenerator[dict[str, Any]]:
         headers = {**self._headers, "Accept": "text/event-stream"}
         try:
             async with self._session.get(
-                f"{self.url}/api/events",
+                f"{self.url}{path}",
                 headers=headers,
                 ssl=self._ssl,
                 timeout=EVENTS_TIMEOUT,
             ) as resp:
                 if resp.status in (401, 403):
-                    raise WudAuthError(f"HTTP {resp.status} on /api/events")
+                    raise WudAuthError(f"HTTP {resp.status} on {path}")
                 if resp.status >= 400:
-                    raise WudError(f"HTTP {resp.status} on /api/events")
-                yield {"type": EVENT_CONNECTED}
+                    raise WudError(f"HTTP {resp.status} on {path}")
+                if (
+                    path == "/api/log/stream"
+                    and resp.content_type != "text/event-stream"
+                ):
+                    raise WudError(f"Expected an event stream on {path}")
+                if connected:
+                    yield {"type": EVENT_CONNECTED}
                 data_lines: list[str] = []
                 async for raw in resp.content:
                     line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
@@ -169,9 +184,11 @@ class WudApiClient:
                         payload = "\n".join(data_lines)
                         data_lines = []
                         try:
-                            yield json.loads(payload)
+                            record = json.loads(payload)
+                            if isinstance(record, dict):
+                                yield record
                         except ValueError:
                             _LOGGER.debug("Ignoring malformed SSE payload: %s", payload)
         except (aiohttp.ClientError, TimeoutError, ValueError) as err:
             # ValueError: line longer than the stream reader buffer
-            raise WudConnectionError(f"Event stream error: {err}") from err
+            raise WudConnectionError(f"Event stream error on {path}: {err}") from err

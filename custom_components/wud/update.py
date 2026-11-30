@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import aclosing
 from enum import StrEnum
 import logging
-import math
 import time
 from typing import Any
 
@@ -34,12 +34,12 @@ from .github import (
     releases_page,
     resolve_github_repository,
 )
+from .pull_progress import PullProgress
 
 _LOGGER = logging.getLogger(__name__)
 
 PARALLEL_UPDATES = 0
 
-PROGRESS_TICK = 2  # seconds
 SETTLE_TIMEOUT = 45  # seconds to wait for WUD to index the new container
 SETTLE_POLL = 3
 
@@ -57,25 +57,18 @@ class Stage(StrEnum):
     DONE = "done"
 
 
-# stage -> (percentage reached when entering the stage, ceiling the
-# progress creeps toward while waiting for the next stage, creep time constant)
-STAGES: dict[Stage, tuple[int, int, float]] = {
-    Stage.STARTING: (0, 5, 2),
-    Stage.PULLING: (5, 60, 45),
-    Stage.STOPPED: (65, 74, 5),
-    Stage.REMOVED: (75, 84, 5),
-    Stage.CREATED: (85, 94, 5),
-    Stage.STARTED: (95, 98, 5),
-    Stage.FINALIZING: (98, 99, 10),
-    Stage.DONE: (100, 100, 1),
+# Milestones after downloading are tied to observed container events.
+STAGES: dict[Stage, int | None] = {
+    Stage.STARTING: 0,
+    Stage.PULLING: None,
+    Stage.STOPPED: 65,
+    Stage.REMOVED: 75,
+    Stage.CREATED: 85,
+    Stage.STARTED: 95,
+    Stage.FINALIZING: 98,
+    Stage.DONE: 100,
 }
 _ORDER = list(STAGES)
-
-
-def stage_progress(stage: Stage, elapsed: float) -> int:
-    """Percentage after spending `elapsed` seconds in `stage`."""
-    floor, ceiling, tau = STAGES[stage]
-    return int(floor + (ceiling - floor) * (1 - math.exp(-max(elapsed, 0) / tau)))
 
 
 async def async_setup_entry(
@@ -256,12 +249,11 @@ class WudUpdateEntity(CoordinatorEntity[WudCoordinator], UpdateEntity):
         # Install progress
         self._installing = False
         self._stage: Stage | None = None
-        self._stage_since = 0.0
-        self._percentage = 0
+        self._percentage: int | None = None
         self._old_id: str | None = None
         # Last known payload, kept while the container is being replaced
         self._last_container: dict[str, Any] | None = None
-        self._ticker: asyncio.Task | None = None
+        self._pull_task: asyncio.Task | None = None
 
         self._sync_attrs()
 
@@ -309,7 +301,7 @@ class WudUpdateEntity(CoordinatorEntity[WudCoordinator], UpdateEntity):
         self._schedule_lookups()
 
     async def async_will_remove_from_hass(self) -> None:
-        for task in (self._ticker, self._trigger_lookup, self._release_lookup):
+        for task in (self._pull_task, self._trigger_lookup, self._release_lookup):
             if task and not task.done():
                 task.cancel()
         await super().async_will_remove_from_hass()
@@ -476,18 +468,23 @@ class WudUpdateEntity(CoordinatorEntity[WudCoordinator], UpdateEntity):
 
         self._installing = True
         self._old_id = container["id"]
-        self._percentage = 0
         self._set_stage(Stage.STARTING)
-        self._ticker = self.hass.async_create_background_task(
-            self._tick(), f"wud progress {self._key}"
-        )
         try:
             self._set_stage(Stage.PULLING)
+            if trigger["type"] in PREFERRED_TRIGGER_TYPES:
+                progress = PullProgress(
+                    f"trigger.{trigger['type']}.{trigger['name']}",
+                    f"{container['watcher']}_{container['name']}",
+                    time.time() * 1000,
+                )
+                self._pull_task = self.hass.async_create_background_task(
+                    self._track_pull(progress), f"wud pull progress {self._key}"
+                )
             await self.coordinator.api.run_container_trigger(
                 container["id"], trigger["type"], trigger["name"]
             )
             self._set_stage(Stage.FINALIZING)
-            await self._wait_settled()
+            await self._wait_settled(container)
             self._set_stage(Stage.DONE)
         except WudError as err:
             raise HomeAssistantError(
@@ -495,9 +492,9 @@ class WudUpdateEntity(CoordinatorEntity[WudCoordinator], UpdateEntity):
                 f"{trigger['type']}.{trigger['name']} failed: {err}"
             ) from err
         finally:
-            if self._ticker:
-                self._ticker.cancel()
-                self._ticker = None
+            if self._pull_task:
+                self._pull_task.cancel()
+                self._pull_task = None
             self._installing = False
             self._stage = None
             self._old_id = None
@@ -505,8 +502,25 @@ class WudUpdateEntity(CoordinatorEntity[WudCoordinator], UpdateEntity):
             self._sync_attrs()
             self.async_write_ha_state()
 
-    async def _wait_settled(self) -> None:
-        """Wait until WUD indexed the replacement container (new id)."""
+    async def _track_pull(self, progress: PullProgress) -> None:
+        try:
+            async with aclosing(self.coordinator.api.logs()) as logs:
+                async for record in logs:
+                    if self._stage != Stage.PULLING:
+                        return
+                    value = progress.record(record)
+                    if value is not None and value > (self._percentage or 0):
+                        self._percentage = value
+                        self._write_progress()
+        except WudError as err:
+            _LOGGER.debug("Pull progress unavailable for %s: %s", self._key, err)
+
+    async def _wait_settled(self, original: dict[str, Any]) -> None:
+        """Confirm the requested image appears on the running container."""
+        kind = original.get("updateKind") or {}
+        result = original.get("result") or {}
+        expected_tag = result.get("tag") or kind.get("remoteValue")
+        expected_digest = kind.get("remoteValue") or result.get("digest")
         deadline = time.monotonic() + SETTLE_TIMEOUT
         while time.monotonic() < deadline:
             try:
@@ -514,14 +528,29 @@ class WudUpdateEntity(CoordinatorEntity[WudCoordinator], UpdateEntity):
             except WudError:
                 containers = []
             for item in containers:
-                if container_key(item) == self._key and (
-                    item.get("id") != self._old_id or not item.get("updateAvailable")
-                ):
+                if container_key(item) != self._key or item.get("status") != "running":
+                    continue
+                image = item.get("image") or {}
+                if kind.get("kind") == "digest" and expected_digest:
+                    confirmed = (image.get("digest") or {}).get(
+                        "value"
+                    ) == expected_digest
+                elif kind.get("kind") == "tag" and expected_tag:
+                    confirmed = (image.get("tag") or {}).get("value") == expected_tag
+                else:
+                    confirmed = (
+                        item.get("id") != self._old_id
+                        and item.get("updateAvailable") is False
+                    )
+                if confirmed:
                     data = dict(self.coordinator.data or {})
                     data[self._key] = item
                     self.coordinator.async_set_updated_data(data)
                     return
             await asyncio.sleep(SETTLE_POLL)
+        raise WudError(
+            "WUD did not confirm the requested image on the running container"
+        )
 
     @callback
     def _on_container_event(self, event_type: str, container: dict[str, Any]) -> None:
@@ -546,20 +575,9 @@ class WudUpdateEntity(CoordinatorEntity[WudCoordinator], UpdateEntity):
         if self._stage is not None and _ORDER.index(stage) <= _ORDER.index(self._stage):
             return
         self._stage = stage
-        self._stage_since = time.monotonic()
-        self._percentage = max(self._percentage, STAGES[stage][0])
+        self._percentage = STAGES[stage]
         _LOGGER.debug("%s update stage: %s (%s%%)", self._key, stage, self._percentage)
         self._write_progress()
-
-    async def _tick(self) -> None:
-        while True:
-            await asyncio.sleep(PROGRESS_TICK)
-            if self._stage is None:
-                continue
-            value = stage_progress(self._stage, time.monotonic() - self._stage_since)
-            if value > self._percentage:
-                self._percentage = value
-                self._write_progress()
 
     @callback
     def _write_progress(self) -> None:

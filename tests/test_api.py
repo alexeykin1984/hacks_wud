@@ -142,3 +142,18 @@ async def test_events_server_error(
     with pytest.raises(WudError):
         async for _ in _client(hass).events():
             pass
+
+
+async def test_log_stream_parsing(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    aioclient_mock.get(
+        f"{URL}/api/log/stream",
+        headers={"Content-Type": "text/event-stream"},
+        content=(
+            b'data: {"msg": "Pull image example:v2", "time": 1001}\n\ndata: null\n\n'
+        ),
+    )
+    assert [log async for log in _client(hass).logs()] == [
+        {"msg": "Pull image example:v2", "time": 1001}
+    ]

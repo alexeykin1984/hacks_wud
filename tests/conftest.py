@@ -67,6 +67,7 @@ def wud(aioclient_mock: AiohttpClientMocker) -> WudState:
         return AiohttpClientMockResponse(method, url, json=state.containers)
 
     aioclient_mock.get(f"{URL}/api/app", json=APP)
+    aioclient_mock.get(f"{URL}/api/log/stream", status=404)
     aioclient_mock.get(f"{URL}/api/containers", side_effect=list_containers)
     aioclient_mock.get(
         f"{URL}/api/containers/{MATTER['id']}/triggers",

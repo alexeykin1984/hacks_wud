@@ -34,6 +34,14 @@
 
 ## Установка
 
+В Home Assistant 2026.11 и новее откройте **Настройки → Marketplace →
+Добавить по ссылке**, при необходимости подключите GitHub и укажите
+`https://github.com/alexeykin1984/hacks_wud`. Установите **WUD (What's Up Docker)**,
+затем добавьте интеграцию **WUD** в разделе **Настройки → Устройства и службы**.
+После обновления Marketplace предложит перезапустить Home Assistant.
+
+В более ранних версиях Home Assistant:
+
 1. HACS → Интеграции → ⋮ → *Пользовательские репозитории* → добавьте
    `https://github.com/alexeykin1984/hacks_wud` (категория *Integration*)
    и установите **WUD (What's Up Docker)**.
