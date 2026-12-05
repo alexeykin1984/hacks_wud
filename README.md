@@ -121,8 +121,9 @@ Apply it with `docker compose pull wud && docker compose up -d wud`.
 ## How the progress is calculated
 
 During an image pull, the integration reads layer progress from the WUD log stream
-for Docker and Docker Compose triggers. It uses byte counts when available and
-shows indeterminate progress while it waits for enough data. Later milestones
+for Docker and Docker Compose triggers. It weights layers by byte size when all sizes are known and otherwise averages
+the reported layer percentages, counting waiting layers as zero. Cached layers
+are excluded. Later milestones
 follow container events and the trigger response. The current stage is in the
 `update_stage` attribute.
 

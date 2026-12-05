@@ -17,11 +17,11 @@ def test_weighted_progress_and_log_correlation() -> None:
 
     assert record("Pull image example:v2", time=999) is None
     assert record("Layer a: Downloading [====>] 50MB/100MB") is None
-    assert record("Pull image example:v2") is None
+    assert record("Pull image example:v2") == 5
     assert record("Layer cached: Already exists") is None
-    assert record("Layer a: Pulling fs layer") is None
-    assert record("Layer b: Waiting") is None
-    assert record("Layer a: Downloading [====>] 50MB/100MB") is None
+    assert record("Layer a: Pulling fs layer") == 5
+    assert record("Layer b: Waiting") == 5
+    assert record("Layer a: Downloading [====>] 50MB/100MB") == 18
     assert record("Layer b: Downloading [====>] 5MB/10MB", container="other") is None
     assert record("Layer b: Downloading [====>] 5MB/10MB") == 32
     assert record("Layer a: Extracting [====>] 2MB/100MB") == 57
@@ -43,3 +43,7 @@ def test_percentage_only_and_retry() -> None:
     assert record("Layer a: Downloading [80%]") == 49
     record("Pull image example:v2")
     assert record("Layer b: Downloading [40%]") == 27
+
+    assert record("Layer c: Waiting") == 16
+    assert record("Layer c: Downloading [20%]") == 21
+    assert record("Layer c: Extracting") == 43
